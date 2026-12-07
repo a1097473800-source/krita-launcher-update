@@ -1,13 +1,12 @@
 {
-  "version": "1.2.3",
+  "version": "1.2.5",
   "product_id": "drowmai-krita-launcher",
   "package_type": "launcher",
-  "size": 22788178,
-  "sha256": "6ec4dc85c4ffe87b7205e86b00b688d8629ae8b59258d635184a7f2e64f41fe6",
-  "url": "https://github.com/a1097473800-source/krita-launcher-update/releases/download/1.2.3/KritaLauncherSetup.exe",
-  "notes": "增加百度网盘手动下载、解压及模型归位、国内源依赖修复与进度显示；保留更新和断点续传修复。",
+  "size": 22802277,
+  "sha256": "a7c4c49bf4887d1bb8e77992c28403e5f9021e2d89d1d9e65ea969dbb9670c11",
+  "url": "https://github.com/a1097473800-source/krita-launcher-update/releases/download/1.2.5/KritaLauncherSetup.exe",
+  "notes": "升级课程 Torch 为 CUDA 12.8（降低驱动门槛并兼容 RTX 20~50 系）；取消一键启动前 90 秒阻塞全量体检，新增 CPU 兼容模式启动、控制台直出底层错误并彻底清理子进程环境变量。",
   "force": false,
   "channel": "stable",
-  "mirrors": [],
-  "published_at": "2026-11-16"
+  "mirrors": []
 }
