@@ -1,19 +1,30 @@
 # Krita + ComfyUI 启动器
 
-当前正式版本：**1.2.3**。
+当前正式版本：**1.2.5**。
 
-[下载启动器](https://github.com/a1097473800-source/krita-launcher-update/releases/download/1.2.3/KritaLauncherSetup.exe) · [发布说明](https://github.com/a1097473800-source/krita-launcher-update/releases/tag/1.2.3)
+[下载最新启动器](https://github.com/a1097473800-source/krita-launcher-update/releases/latest/download/KritaLauncherSetup.exe) · [1.2.5 发布说明](https://github.com/a1097473800-source/krita-launcher-update/releases/tag/1.2.5)
 
 现有学员可以在“环境维护 → 一键更新启动器”检测更新。下载的 EXE 是独立启动器，放在普通文件夹运行即可。需要原 Krita AI 安装入口时，将它放在原启动器目录，与“安装环境包(必留)”并列。
 
-## 本版功能
+## 1.2.5 更新
+
+- 一键启动改为快速检查后直接启动 ComfyUI，取消每次启动前的 90 秒全量阻塞体检。
+- 驱动不满足要求或没有可用 NVIDIA 显卡时，可选择 **CPU 兼容模式（--cpu）** 启动。
+- 修复打包启动器向内置 Python 传递环境变量造成的异常；控制台显示退出码、底层错误和诊断阶段，检测超时不再输出整段源码。
+- “环境维护 → 2. 检测 / 修复环境（含 Torch）”支持课程 **CUDA 12.8 Torch**，优先使用南京大学镜像并校验下载包；符合条件的旧 cu130 环境可通过维护功能迁移。
 
 - “软件安装 → 手动下载”：打开课程百度网盘，提取码 **n35a**。下载 comfyui_core.zip 和整个 models 文件夹，保持分类目录；再由启动器自动解压和放置模型。
 - “环境维护 → 检测 / 修复依赖”：普通依赖优先使用清华源，阿里云源备用；显示下载进度、速度、耗时和等待提示。
 - 可从同版压缩包恢复内置 Python / Torch，保留旧 Python 备份，模型和工作流留在原处。
 - 在线资源下载保留断点并校验；更新校验包身份、备份原文件并确认新版启动。
 
-本仓库和 Release 不包含大型课程模型。显卡驱动或 GPU 架构不兼容仍需使用适配环境；检测报告用于定位原因，不能用重装普通依赖代替驱动兼容处理。
+**GitHub 提供启动器及修复源码。** ComfyUI 核心环境与大型模型仍通过课程资源渠道单独提供；仅更新 EXE 不会自动替换已经安装的 Torch。若旧环境有驱动兼容问题，请运行上述检测 / 修复功能，或选择 CPU 兼容模式。
+
+## 文件校验
+
+- 文件：`KritaLauncherSetup.exe`
+- 大小：`22802277` 字节
+- SHA256：`a7c4c49bf4887d1bb8e77992c28403e5f9021e2d89d1d9e65ea969dbb9670c11`
 
 ## 源码与构建
 
@@ -39,4 +50,4 @@ $env:KRITA_UPDATE_TEST_EXE = (Resolve-Path ../KritaLauncherSetup.exe).Path
 python -X utf8 -B -m unittest discover -s tests -v
 ```
 
-本版 57 项测试通过，并在隔离目录验证了新协议及旧 1.2.1/1.2.2 参数更新、备份、配置保留和正确路径重启。尚未在所有学员故障电脑上完成实际课程生图验收。
+本次发布前重新执行 **77 项测试，全部通过**，包含成品 EXE 版本校验、下载校验、配置保留、替换失败回退、更新重启、快速启动、CPU 模式及 Torch 修复路径。各学员电脑的驱动、硬件和实际课程生图仍需按具体环境验收。
