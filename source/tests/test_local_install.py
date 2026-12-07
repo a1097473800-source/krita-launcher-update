@@ -28,6 +28,8 @@ class LocalInstallTests(unittest.TestCase):
                         'python_embeded/python.exe': b'non executable test fixture',
                         'python_embeded/Lib/site-packages/torch/__init__.py': b'# fixture torch',
                         'python_embeded/python313._pth': b'.\nLib/site-packages\nimport site\n'}
+        for relative in local.RUNTIME_FILES:
+            self.content.setdefault(relative, b'non executable fixture')
         self.make_core()
         self.destination = self.root / '安装位置'
 
@@ -69,6 +71,17 @@ class LocalInstallTests(unittest.TestCase):
         self.assertEqual(second['copied'], 0)
         self.assertEqual(second['skipped'], 3)
         self.assertEqual(workflow.read_text(encoding='utf-8'), 'student workflow')
+
+    def test_existing_core_with_missing_torch_is_restored_before_copying_models(self):
+        first = self.install()
+        root = Path(first['comfy_root'])
+        torch_file = root / 'python_embeded/Lib/site-packages/torch/__init__.py'
+        torch_file.unlink()
+        before = (root / 'ComfyUI/models/loras/loras.safetensors').read_bytes()
+        self.install()
+        self.assertTrue(torch_file.is_file())
+        self.assertTrue(list(root.glob('python_embeded.backup-*')))
+        self.assertEqual((root / 'ComfyUI/models/loras/loras.safetensors').read_bytes(), before)
 
     def test_different_existing_model_is_preserved_and_not_marked_complete(self):
         first = self.install()
@@ -163,6 +176,24 @@ class LocalInstallTests(unittest.TestCase):
     def test_download_source_cannot_be_an_install_target(self):
         with self.assertRaisesRegex(local.LocalInstallError, '分开放置'):
             local.install_downloads(self.downloads, self.downloads / 'install')
+
+    def test_check_runtime_files_recognizes_staged_torch_overlay(self):
+        result = self.install()
+        root = Path(result['comfy_root'])
+        site = root / 'python_embeded/Lib/site-packages'
+        for rel in local.RUNTIME_FILES[1:]:
+            (root / rel).unlink()
+        stage = root / 'python_embeded/_launcher_packages/torch_12345'
+        for rel in local.RUNTIME_FILES[1:]:
+            sub = rel[len('python_embeded/Lib/site-packages/'):]
+            target = stage / sub
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(b'staged torch fixture')
+        (site / 'zz_drowm_repair.pth').write_text(
+            'import os,sys; sys.path.insert(0, os.path.join(os.path.dirname(sys.executable), "_launcher_packages", "torch_12345"))\n',
+            encoding='utf-8',
+        )
+        local.check_runtime_files(root)
 
 
 if __name__ == '__main__':

@@ -147,6 +147,22 @@ class DependencyTests(unittest.TestCase):
         self.assertFalse((self.site / 'zz_drowm_repair.pth').exists())
         self.assertEqual(self.python.read_bytes(), b'fixture, never executed')
 
+    def test_requirement_diagnostic_tolerates_corrupt_dist_info(self):
+        import importlib.metadata
+        import pathlib
+        import re
+        class BrokenDist:
+            metadata = None
+            version = '0.0.0'
+        class GoodDist:
+            metadata = {'Name': 'Packaging'}
+            version = '25.0'
+        info = {}
+        ns = {'info': info, 'importlib': importlib, 'pathlib': pathlib, 're': re}
+        with mock.patch.object(importlib.metadata, 'distributions', return_value=[BrokenDist(), GoodDist()]):
+            exec(deps.REQUIREMENT_DIAGNOSTIC, ns)
+        self.assertEqual(info['installed'].get('packaging'), '25.0')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

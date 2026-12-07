@@ -109,6 +109,26 @@ class RepairTests(unittest.TestCase):
         self.assertEqual(DownloadHandler.requests_seen[0], 700000)
         self.assertEqual(self.path.read_bytes(), PAYLOAD)
 
+    def test_visible_progress_can_cancel_and_resume_download(self):
+        import launcher_local
+        cancel = threading.Event()
+        events = []
+        def progress(done, total):
+            events.append((done, total))
+            if done >= 131072:
+                cancel.set()
+        with self.assertRaises(launcher_local.TaskCancelled):
+            self.fetch(progress_callback=progress, cancel=cancel)
+        part = pathlib.Path(str(self.path) + '.part')
+        length = part.stat().st_size
+        self.assertGreaterEqual(length, 131072)
+        self.assertFalse(self.path.exists())
+        cancel.clear()
+        self.fetch(cancel=cancel)
+        self.assertEqual(self.path.read_bytes(), PAYLOAD)
+        self.assertIn(length, DownloadHandler.requests_seen)
+        self.assertTrue(events)
+
     def test_no_progress_exhaustion_keeps_partial(self):
         # A failing opener never gets far enough to receive a response.
         class Offline:
@@ -155,11 +175,113 @@ class RepairTests(unittest.TestCase):
 
     def test_environment_error_classification(self):
         self.assertEqual(repair.classify_environment({"torch_cuda": "13.0", "cuda_error": "driver too old"}, {"cuda_api": 12080, "cuda_max": "12.8"})[0], "driver_too_old")
+        self.assertEqual(repair.classify_environment({"torch_cuda": "12.8", "cuda_error": "not supported"}, {"cuda_api": 12060, "cuda_max": "12.6"})[0], "driver_too_old")
         self.assertEqual(repair.classify_environment({"torch_cuda": None}, {})[0], "cpu_torch")
-        self.assertEqual(repair.classify_environment({"torch_cuda": "13.0", "cuda_error": "no kernel image is available"}, {})[0], "gpu_architecture")
-        self.assertEqual(repair.classify_environment({"torch_cuda": "13.0", "kernel_ok": True, "import_errors": {"thing": "missing"}}, {})[0], "dependency_error")
-        self.assertEqual(repair.classify_environment({"torch_cuda": "13.0", "kernel_ok": True, "requirements_scan_error": "missing pip"}, {})[0], "dependency_error")
-        self.assertEqual(repair.classify_environment({"torch_cuda": "13.0", "kernel_ok": True}, {})[0], "ok")
+        self.assertEqual(repair.classify_environment({"torch_cuda": "12.8", "cuda_error": "no kernel image is available"}, {})[0], "gpu_architecture")
+        self.assertEqual(repair.classify_environment({"torch_cuda": "12.8", "kernel_ok": True, "import_errors": {"thing": "missing"}}, {})[0], "dependency_error")
+        self.assertEqual(repair.classify_environment({"torch_cuda": "12.8", "kernel_ok": True, "requirements_scan_error": "missing pip"}, {})[0], "dependency_error")
+        self.assertEqual(repair.classify_environment({"torch_cuda": "12.8", "kernel_ok": True}, {})[0], "ok")
+        code, msg = repair.classify_environment({"incomplete_stage": "torch_import", "exit_code": 0xC0000135}, {})
+        self.assertEqual(code, "python_error")
+        self.assertIn("导入 Torch", msg)
+        self.assertIn("0xC0000135", msg)
+
+    def test_clean_environment_strips_pyinstaller_leaks(self):
+        fake_mei = r"C:\Temp\_MEI12345"
+        with mock.patch.dict(os.environ, {
+            "_PYI_ARCHIVE_FILE": "a.exe",
+            "_MEIPASS2": fake_mei,
+            "OPENSSL_MODULES": fake_mei + r"\ossl-modules",
+            "TCL_LIBRARY": fake_mei + r"\_tcl_data",
+            "TK_LIBRARY": fake_mei + r"\_tk_data",
+            "PYTHONSTARTUP": "x.py",
+            "PATH": fake_mei + os.pathsep + r"C:\Windows\System32",
+        }), mock.patch.object(repair.sys, "_MEIPASS", fake_mei, create=True):
+            env = repair.clean_environment()
+        for key in ("_PYI_ARCHIVE_FILE", "_MEIPASS2", "OPENSSL_MODULES", "TCL_LIBRARY", "TK_LIBRARY", "PYTHONSTARTUP"):
+            self.assertNotIn(key, env)
+        self.assertNotIn(fake_mei, env["PATH"])
+        self.assertEqual(env["PYTHONUTF8"], "1")
+
+    def test_present_report_logs_runtime_error_and_stderr(self):
+        logs = []
+        app = types.SimpleNamespace(
+            base_dir=str(self.path.parent),
+            after=lambda delay, fn, *args: fn(*args),
+            log_to_console=lambda text: logs.append(text),
+        )
+        report = {
+            "code": "python_error",
+            "message": "内置 Python 未能完成检测",
+            "python_exit_code": 0xC0000135,
+            "stderr": "DLL missing stderr detail",
+            "environment": {"runtime_error": "fatal init error"},
+        }
+        repair.present_report(app, report)
+        joined = "".join(logs)
+        self.assertIn("0xC0000135", joined)
+        self.assertIn("fatal init error", joined)
+        self.assertIn("DLL missing stderr detail", joined)
+
+    def test_diagnose_timeout_never_leaks_source_code(self):
+        root = self.path.parent / "timeout_env"
+        (root / "python_embeded").mkdir(parents=True)
+        (root / "python_embeded/python.exe").write_bytes(b"fixture")
+        (root / "ComfyUI").mkdir(parents=True)
+        (root / "ComfyUI/main.py").write_bytes(b"# fixture")
+        timeout_err = repair.subprocess.TimeoutExpired(cmd=["python", "-c", "import importlib\nsecret_diag_code"], timeout=180)
+        with mock.patch.object(repair.subprocess, "run", side_effect=timeout_err):
+            report = repair.diagnose_environment(root, timeout=180)
+        self.assertEqual(report["code"], "diagnostic_timeout")
+        self.assertNotIn("import importlib", report["message"])
+        self.assertIn("180 秒", report["message"])
+
+    def test_start_checked_process_launches_directly_and_supports_cpu_fallback(self):
+        root = self.path.parent / "fast_start_env"
+        (root / "python_embeded/Lib/site-packages/torch").mkdir(parents=True)
+        (root / "python_embeded/python.exe").write_bytes(b"fixture")
+        (root / "python_embeded/Lib/site-packages/torch/__init__.py").write_bytes(b"# torch")
+        meta = root / "python_embeded/Lib/site-packages/torch-2.10.0+cu128.dist-info"
+        meta.mkdir(parents=True)
+        (meta / "METADATA").write_text("Name: torch\nVersion: 2.10.0+cu128\n", encoding="utf-8")
+        (root / "ComfyUI").mkdir(parents=True)
+        (root / "ComfyUI/main.py").write_bytes(b"# main")
+
+        def make_app(choice):
+            return types.SimpleNamespace(
+                _resolve_comfy_root=lambda: str(root),
+                _launcher_msgbox=types.SimpleNamespace(askyesnocancel=lambda *a, **kw: choice, askyesno=lambda *a, **kw: False),
+                after=lambda delay, fn, *args: fn(*args),
+                log_to_console=lambda text: None,
+                set_status=lambda text: None,
+                read_process_output=lambda proc: None,
+                start_btn=types.SimpleNamespace(configure=lambda **kw: None),
+                stop_btn=types.SimpleNamespace(configure=lambda **kw: None),
+                comfy_process=None,
+            )
+
+        with mock.patch.object(repair, "diagnose_environment") as diag, \
+             mock.patch.object(repair, "driver_information", return_value={"cuda_api": 12080, "cuda_max": "12.8"}), \
+             mock.patch.object(repair.subprocess, "Popen", return_value=mock.Mock()) as popen:
+            app = make_app(None)
+            repair.start_checked_process(app)
+            diag.assert_not_called()
+            cmd = popen.call_args.args[0]
+            self.assertNotIn("--cpu", cmd)
+
+        with mock.patch.object(repair, "driver_information", return_value={"cuda_api": 12060, "cuda_max": "12.6"}), \
+             mock.patch.object(repair.subprocess, "Popen", return_value=mock.Mock()) as popen:
+            app = make_app(True)
+            repair.start_checked_process(app)
+            cmd = popen.call_args.args[0]
+            self.assertIn("--cpu", cmd)
+            self.assertTrue(app._comfy_cpu_mode)
+
+        with mock.patch.object(repair, "driver_information", return_value={"cuda_api": 12060, "cuda_max": "12.6"}), \
+             mock.patch.object(repair.subprocess, "Popen", return_value=mock.Mock()) as popen:
+            app = make_app(None)
+            repair.start_checked_process(app)
+            popen.assert_not_called()
 
     def test_zip_traversal_preflight(self):
         archive = self.path.parent / "bad.zip"
@@ -173,6 +295,9 @@ class RepairTests(unittest.TestCase):
         with zipfile.ZipFile(archive, "w") as z:
             z.writestr("ComfyUI/main.py", "# test only")
             z.writestr("python_embeded/python.exe", b"not executed")
+            from launcher_local import RUNTIME_FILES
+            for name in RUNTIME_FILES[1:]:
+                z.writestr(name, b'not executed')
         target = self.path.parent / "installed"
         target.mkdir()
         downloaded = []
