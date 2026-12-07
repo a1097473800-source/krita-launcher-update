@@ -14,6 +14,12 @@ import zipfile
 SHARE_URL = "https://pan.baidu.com/s/11QUPcDYLSrRuY9ELTZzgcg?pwd=n35a"
 SHARE_CODE = "n35a"
 CHUNK = 2 * 1024 * 1024
+RUNTIME_FILES = ("python_embeded/python.exe", "python_embeded/Lib/site-packages/torch/__init__.py",
+                 "python_embeded/Lib/site-packages/torchvision/__init__.py",
+                 "python_embeded/Lib/site-packages/torchaudio/__init__.py",
+                 "python_embeded/Lib/site-packages/torch/lib/c10.dll",
+                 "python_embeded/Lib/site-packages/torch/lib/torch_cpu.dll",
+                 "python_embeded/Lib/site-packages/torch/lib/torch_cuda.dll")
 
 
 class LocalInstallError(RuntimeError):
@@ -113,6 +119,60 @@ def core_layout(archive):
     if len(roots) != 1:
         raise LocalInstallError("压缩包中应包含一套完整的 ComfyUI 和 python_embeded")
     return roots[0], files
+
+
+def active_repair_dirs(root):
+    """Return active staged _launcher_packages directories referenced by zz_drowm_repair.pth."""
+    runtime = Path(root) / "python_embeded"
+    pth = runtime / "Lib" / "site-packages" / "zz_drowm_repair.pth"
+    if not pth.is_file():
+        return []
+    dirs = []
+    try:
+        text = pth.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return []
+    for match in re.finditer(r'"_launcher_packages"\s*,\s*"([A-Za-z0-9_.-]+)"', text):
+        candidate = runtime / "_launcher_packages" / match.group(1)
+        if candidate.is_dir():
+            dirs.append(candidate)
+    # Later lines execute sys.path.insert(0, ...) last, so reverse for priority order.
+    return list(reversed(dirs))
+
+
+def check_runtime_files(root):
+    """A main.py and python.exe alone do not prove a course runtime is complete."""
+    root = Path(root)
+    site_prefix = "python_embeded/Lib/site-packages/"
+    search_bases = [root / "python_embeded" / "Lib" / "site-packages", *active_repair_dirs(root)]
+    missing = []
+    for name in RUNTIME_FILES:
+        if name.startswith(site_prefix):
+            rel = name[len(site_prefix):]
+            if not any((base / rel).is_file() and (base / rel).stat().st_size > 0 for base in search_bases):
+                missing.append(name)
+        else:
+            if not (root / name).is_file() or (root / name).stat().st_size == 0:
+                missing.append(name)
+    if missing:
+        raise LocalInstallError("内置 Python / Torch 文件不完整：\n" + "\n".join(missing) + "\n请恢复配套 Python 环境，模型不需要重新下载。")
+
+
+def check_core_package(core, root=None):
+    """Reject incomplete source packages before changing any installed runtime."""
+    with zipfile.ZipFile(core) as archive:
+        prefix, files = core_layout(archive)
+        names = {str(relative): item for item, relative in files}
+        missing = [name for name in RUNTIME_FILES if prefix + name not in names or names[prefix + name].file_size == 0]
+        if missing:
+            raise LocalInstallError("这个核心压缩包缺少配套 Torch 文件，无法用于完整安装或恢复：\n" + "\n".join(missing) + "\n请重新获取完整的课程核心包。")
+        if root is not None:
+            for relative in ("ComfyUI/requirements.txt", "ComfyUI/main.py"):
+                local = Path(root) / relative
+                item = names.get(prefix + relative)
+                if not local.is_file() or item is None or local.read_bytes().replace(b"\r\n", b"\n") != archive.read(item).replace(b"\r\n", b"\n"):
+                    raise LocalInstallError("现有 ComfyUI 与压缩包版本不同，请使用“安装下载好的文件”在新目录安装整套包")
+    return str(core)
 
 
 def extract_zip(source, target, progress=None, cancel=None, only_python=False):
@@ -253,6 +313,7 @@ def copy_models(source, destination, progress=None, cancel=None):
 def install_downloads(download_directory, target_directory, progress=None, cancel=None):
     from launcher_repair import atomic_json
     core, models = find_downloads(download_directory)
+    check_core_package(core)
     list_models(models)  # Verify classification before extracting gigabytes.
     target = Path(target_directory).resolve()
     assert_plain_path(target)
@@ -269,8 +330,13 @@ def install_downloads(download_directory, target_directory, progress=None, cance
         check_cancel(cancel)
         if portable_root(staging) is None:
             raise LocalInstallError("解压后未找到 ComfyUI 主程序或内置 Python")
+        check_runtime_files(staging)
         staging.rename(final)
         root = final
+    try:
+        check_runtime_files(root)
+    except LocalInstallError:
+        restore_python(core, root, progress, cancel)
     result = copy_models(models, root / "ComfyUI/models", progress, cancel)
     result.update(comfy_root=str(root), source=str(core.parent))
     atomic_json(root / "manual-install-report.json", result)
@@ -286,17 +352,11 @@ def restore_python(core, root, progress=None, cancel=None):
     assert_plain_path(root)
     if not (root / "ComfyUI/main.py").is_file():
         raise LocalInstallError("请先指定现有 ComfyUI 便携版目录")
-    with zipfile.ZipFile(core) as archive:
-        prefix, files = core_layout(archive)
-        names = {str(relative): item for item, relative in files}
-        for relative in ("ComfyUI/requirements.txt", "ComfyUI/main.py"):
-            local = root / relative
-            item = names.get(prefix + relative)
-            if not local.is_file() or item is None or local.read_bytes().replace(b"\r\n", b"\n") != archive.read(item).replace(b"\r\n", b"\n"):
-                raise LocalInstallError("现有 ComfyUI 与压缩包版本不同，请使用“安装下载好的文件”在新目录安装整套包")
+    check_core_package(core, root)
     token = str(time.time_ns())
     staging = root / ("_python_restore_" + token)
     extract_zip(core, staging, progress, cancel, only_python=True)
+    check_runtime_files(staging)
     check_cancel(cancel)
     current = root / "python_embeded"
     backup = root / ("python_embeded.backup-" + token)
@@ -400,7 +460,7 @@ def task_window(app, module, title, worker, complete=None):
         else:
             bar.configure(mode="determinate")
             bar.set(1)
-            label.configure(text="操作完成")
+            label.configure(text="文件已处理，环境尚需处理" if isinstance(result, dict) and result.get("ok") is False else "操作完成")
             status.configure(text=f"用时 {int(time.monotonic() - began)} 秒")
             detail.configure(text="文件处理完成。")
             if complete:
@@ -459,11 +519,21 @@ def open_manual_download(app, module):
             app.settings["last_install_dir"] = destination
             app.settings["manual_download_dir"] = download
             app.save_settings()
-            message = f"ComfyUI 已解压，复制 {result['copied']} 个模型文件，已有相同文件 {result['skipped']} 个。\n已自动设置启动路径，可点击“一键启动”。"
+            message = f"ComfyUI 已解压，复制 {result['copied']} 个模型文件，已有相同文件 {result['skipped']} 个。\n" + result["report"]["message"]
             detail.configure(text=message)
-            app.set_status("ComfyUI 和配套模型已安装；启动前将检测本机环境")
+            from launcher_repair import present_report
+            present_report(app, result["report"])
+            app.set_status("安装并检测通过" if result["ok"] else "资源已安装，环境尚需处理，请查看报告")
             ui_log(app, message + "\n安装位置：" + result["comfy_root"] + "\n")
-        task_window(app, module, "安装手动下载的文件", lambda progress, cancel: install_downloads(download, destination, progress, cancel), complete)
+        def worker(progress, cancel):
+            from launcher_repair import diagnose_environment
+            result = install_downloads(download, destination, progress, cancel)
+            emit(progress, "文件已归位，检测实际 Python 和 GPU", detail="检测通过后才提示可用")
+            report = diagnose_environment(result["comfy_root"])
+            check_cancel(cancel)
+            result.update(report=report, ok=report["code"] == "ok")
+            return result
+        task_window(app, module, "安装手动下载的文件", worker, complete)
     module.ctk.CTkButton(window, text="安装下载好的文件（自动解压并放置模型）", height=42, width=450, command=choose_files).pack(pady=(16, 10))
     module.ctk.CTkLabel(window, text="下载文件会保留；同名且内容不同的模型不会被覆盖。", wraplength=550).pack(pady=6)
     window.after(100, window.lift)

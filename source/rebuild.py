@@ -43,7 +43,7 @@ def rebuild(original, output):
         payload.extend(raw)
     sources = [("launcher_main", shim), ("launcher_repair", patch)]
     sources += [(name, (directory / (name + ".py")).read_text(encoding="utf-8"))
-                for name in ("launcher_build", "launcher_updates", "archive_tools", "launcher_local")]
+                for name in ("launcher_build", "launcher_updates", "archive_tools", "launcher_local", "launcher_torch")]
     dependencies = (directory / "launcher_dependencies.py").read_text(encoding="utf-8")
     dependencies += "\nBASELINE_PACKAGES = " + repr(json.loads((directory / "course-packages.json").read_text(encoding="utf-8"))) + "\n"
     sources.append(("launcher_dependencies", dependencies))
@@ -83,7 +83,7 @@ def release_manifest(executable):
             "sha256": file_hash(executable),
             "url": "https://github.com/a1097473800-source/krita-launcher-update/releases/download/"
                    + identity["version"] + "/KritaLauncherSetup.exe",
-            "notes": "增加百度网盘手动下载、解压及模型归位、国内源依赖修复与进度显示；保留更新和断点续传修复。",
+            "notes": "升级课程 Torch 为 CUDA 12.8（降低驱动门槛并兼容 RTX 20~50 系）；取消一键启动前 90 秒阻塞全量体检，新增 CPU 兼容模式启动、控制台直出底层错误并彻底清理子进程环境变量。",
             "force": False, "channel": build.CHANNEL, "mirrors": []}
 
 

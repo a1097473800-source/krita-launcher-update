@@ -26,10 +26,18 @@ IMPORT_TO_PACKAGE = {"PIL": "pillow", "yaml": "pyyaml", "cv2": "opencv-python", 
 
 REQUIREMENT_DIAGNOSTIC = r'''
 info['installed'] = {}
-for distribution in importlib.metadata.distributions():
-    name = re.sub(r'[-_.]+', '-', distribution.metadata.get('Name', '')).lower()
-    if name and name not in info['installed']:
-        info['installed'][name] = distribution.version
+try:
+    for distribution in importlib.metadata.distributions():
+        try:
+            meta = distribution.metadata
+            raw_name = meta.get('Name', '') if meta is not None else ''
+            name = re.sub(r'[-_.]+', '-', str(raw_name)).lower()
+            if name and name not in info['installed']:
+                info['installed'][name] = distribution.version
+        except Exception:
+            continue
+except Exception as error:
+    info['installed_scan_error'] = str(error)
 info['requirements_issues'] = []
 try:
     from pip._vendor.packaging.requirements import Requirement
@@ -70,7 +78,7 @@ def repair_requests(report, baseline=None):
     environment = report.get("environment", {})
     if not environment or environment.get("runtime_error") or environment.get("requirements_scan_error"):
         raise LocalInstallError("无法读取内置 Python 的依赖清单，请使用“从下载包恢复 Python 环境”")
-    if report.get("code") in ("torch_import_error", "cpu_torch", "gpu_architecture", "cuda_unavailable", "driver_too_old"):
+    if report.get("code") in ("torch_missing", "python_path_error", "torch_binary_error", "torch_import_error", "cpu_torch", "gpu_architecture", "cuda_unavailable", "driver_too_old"):
         raise LocalInstallError(report["message"] + "\n普通 PyPI 镜像不能替代 CUDA 专用包。Torch 缺失或损坏时可从下载包恢复；驱动/显卡问题需使用兼容环境。")
     installed = environment.get("installed", {})
     names = set()
@@ -229,7 +237,7 @@ def repair_ordinary_dependencies(root, progress=None, cancel=None, log=None):
     site = root / "python_embeded/Lib/site-packages"
     # Portable Python must enable site initialization for the repair overlay.
     pth_configs = list(python.parent.glob("python*._pth"))
-    if pth_configs and not any(re.search(r"(?m)^\s*import site\s*$", path.read_text(encoding="utf-8")) for path in pth_configs):
+    if pth_configs and not any(re.search(r"(?m)^\s*import site\s*$", path.read_text(encoding="utf-8-sig")) for path in pth_configs):
         raise LocalInstallError("此内置 Python 未启用 site，无法安全加载修复包；请从下载包恢复")
     transaction = str(time.time_ns())
     work = root / "_launcher_dependency_repairs" / transaction
@@ -292,10 +300,10 @@ def open_dependency_tools(app, module):
         return
     window = module.ctk.CTkToplevel(app)
     window.title("检测与修复依赖")
-    window.geometry("640x420")
+    window.geometry("660x510")
     window.transient(app)
     module.ctk.CTkLabel(window, text="检测与修复依赖", font=("Microsoft YaHei", 20)).pack(pady=(24, 12))
-    module.ctk.CTkLabel(window, text="普通依赖使用国内源，下载完成后再启用修复包。\nTorch 缺失或损坏时，可直接从下载包恢复完整 Python 环境。", wraplength=580).pack(pady=8)
+    module.ctk.CTkLabel(window, text="推荐先检测并修复：区分缺少 Torch、Python 路径和 DLL 错误。\n课程 Torch（CUDA 12.8）可从国内专用源补装，下载断点会保留。", wraplength=600).pack(pady=8)
     def completed(result, detail):
         if result.get("report"):
             present_report(app, result["report"])
@@ -308,11 +316,34 @@ def open_dependency_tools(app, module):
             emit(progress, "检查 GPU 和依赖", detail="检查实际运行情况，请稍候……")
             report = diagnose_environment(root)
             check_cancel(cancel)
-            return {"message": report["message"], "report": report}
+            return {"message": report["message"], "report": report, "ok": report["code"] == "ok"}
         task_window(app, module, "检测环境", worker, completed)
     def repair():
         window.destroy()
-        task_window(app, module, "国内源修复普通依赖", lambda progress, cancel: repair_ordinary_dependencies(
+        def worker(progress, cancel):
+            from launcher_torch import install_course_torch, can_migrate_legacy_torch
+            emit(progress, "检测环境并选择修复方式", detail="缺少 Torch 或旧版 CUDA 13.0 兼容迁移走专用源，普通包走国内 PyPI")
+            report = diagnose_environment(root)
+            app.after(0, present_report, app, report)
+            check_cancel(cancel)
+            if report["code"] in ("torch_missing", "python_path_error", "torch_import_error") or can_migrate_legacy_torch(report):
+                torch_result = install_course_torch(root, progress, cancel, lambda text: ui_log(app, text))
+                if not torch_result.get("ok") and torch_result.get("report", {}).get("code") == "dependency_error":
+                    try:
+                        dep_result = repair_ordinary_dependencies(root, progress, cancel, lambda text: ui_log(app, text))
+                        dep_result["ok"] = dep_result.get("report", {}).get("code") == "ok"
+                        return dep_result
+                    except LocalInstallError as dep_error:
+                        torch_result["message"] += "\n普通依赖补充未完成：" + str(dep_error)
+                return torch_result
+            if report["code"] in ("torch_binary_error", "driver_too_old", "gpu_architecture", "cuda_unavailable", "cpu_torch", "environment_missing", "python_error", "diagnostic_timeout", "diagnostic_error"):
+                return {"ok": False, "report": report, "message": report["message"]}
+            return repair_ordinary_dependencies(root, progress, cancel, lambda text: ui_log(app, text))
+        task_window(app, module, "检测并修复环境", worker, completed)
+    def torch():
+        from launcher_torch import install_course_torch
+        window.destroy()
+        task_window(app, module, "补装课程 Torch（国内专用源）", lambda progress, cancel: install_course_torch(
             root, progress, cancel, lambda text: ui_log(app, text)), completed)
     def restore():
         core = filedialog.askopenfilename(parent=window, title="选择网盘下载好的 comfyui_core.zip", filetypes=[("ComfyUI 核心压缩包", "*.zip")],
@@ -324,10 +355,11 @@ def open_dependency_tools(app, module):
             result = restore_python(core, root, progress, cancel)
             emit(progress, "Python 已恢复，检查实际运行环境", detail="模型和工作流保持原位置；旧 Python 已备份")
             report = diagnose_environment(root)
-            result.update(report=report, message="内置 Python 已恢复；" + report["message"])
+            result.update(report=report, message="内置 Python 已恢复；" + report["message"], ok=report["code"] == "ok")
             return result
         task_window(app, module, "从下载包恢复 Python 环境", worker, completed)
-    for text, command in (("检测环境 / 导出报告", diagnose), ("国内源修复普通依赖", repair), ("从下载包恢复 Python 环境（含 Torch）", restore)):
+    for text, command in (("检测环境 / 导出报告", diagnose), ("检测并修复环境（推荐）", repair),
+                          ("补装课程 Torch CUDA 12.8（国内源 / 显示进度）", torch), ("从下载包恢复 Python 环境（含 Torch）", restore)):
         module.ctk.CTkButton(window, text=text, height=42, width=500, command=command).pack(pady=8)
     module.ctk.CTkLabel(window, text="每一步都显示状态和耗时；下载有进度，等待响应有提示，可停止。", wraplength=580).pack(pady=10)
     window.after(100, window.lift)

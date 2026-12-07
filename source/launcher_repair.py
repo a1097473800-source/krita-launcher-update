@@ -12,6 +12,8 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import subprocess
+import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -82,7 +84,9 @@ class ResumableDownloader:
         # SafeRedirectHandler prevents forwarding private-repo tokens to CDNs.
         return self.opener.open(urllib.request.Request(url, headers=headers), timeout=self.timeout)
 
-    def fetch(self, urls, destination, *, size, sha256="", headers=None, identity=""):
+    def fetch(self, urls, destination, *, size, sha256="", headers=None, identity="", progress_callback=None, cancel=None):
+        from launcher_local import check_cancel, sha_file
+        check_cancel(cancel)
         if not urls:
             raise PermanentDownloadError("没有可用下载地址")
         if not isinstance(size, int) or size < 0:
@@ -99,7 +103,7 @@ class ResumableDownloader:
         if path.is_file() and path.stat().st_size == size:
             if sha256:
                 self.log(f"校验已有文件：{path.name}\n")
-            if not sha256 or digest_file(path) == sha256:
+            if not sha256 or sha_file(path, cancel) == sha256:
                 self.log(f"完整性校验通过，跳过下载：{path.name}\n")
                 return str(path)
         if path.exists():
@@ -132,6 +136,7 @@ class ResumableDownloader:
         permanent_sources = set()
         with open(part, "ab") as stream:
             while offset < size:
+                check_cancel(cancel)
                 start = offset
                 end = min(size - 1, start + self.block_bytes - 1)
                 url = urls[source_index % len(urls)]
@@ -162,12 +167,15 @@ class ResumableDownloader:
                             raise PermanentDownloadError("下载地址返回网页，文件未被当作模型保存")
                         received = 0
                         while received < response_size:
+                            check_cancel(cancel)
                             piece = response.read(min(64 * 1024, response_size - received))
                             if not piece:
                                 raise DownloadError("连接提前关闭")
                             stream.write(piece)
                             offset += len(piece)
                             received += len(piece)
+                            if progress_callback:
+                                progress_callback(offset, size)
                             progress = int(offset * 100 / size)
                             if progress // 5 > last_progress // 5:
                                 self.log(f"[{path.name}] {progress}%（{offset / 1024**2:.1f} / {size / 1024**2:.1f} MB）\n")
@@ -212,10 +220,11 @@ class ResumableDownloader:
             raise DownloadError("文件长度不匹配，断点已保留")
         if sha256:
             self.log(f"正在验证 SHA256：{path.name}\n")
-            if digest_file(part) != sha256:
+            if sha_file(part, cancel) != sha256:
                 bad = Path(str(part) + f".bad-hash-{time.time_ns()}")
                 os.replace(part, bad)
                 raise PermanentDownloadError(f"文件校验失败，未标记为完成；已保留异常文件：{bad.name}")
+        check_cancel(cancel)
         os.replace(part, path)
         state_path.unlink(missing_ok=True)
         atomic_json(verified_path, {**expected, "mtime_ns": path.stat().st_mtime_ns})
@@ -310,26 +319,63 @@ def download_modelscope_file(app, repo_id, revision, remote_path, local_path, to
 
 DIAGNOSTIC_CODE = r'''
 import importlib
+import importlib.util
 import importlib.metadata
 import json
+import os
 import pathlib
+import platform
 import re
 import sys
-info = {'python': sys.version.split()[0], 'packages': {}, 'import_errors': {}, 'kernel_ok': False}
+
+out_file = os.environ.get('KRITA_DIAG_OUT')
+info = {'python': sys.version.split()[0], 'packages': {}, 'import_errors': {}, 'kernel_ok': False,
+        'executable': sys.executable, 'sys_path': sys.path, 'module_specs': {}, 'package_files': {}, 'path_configs': {},
+        'platform': sys.platform, 'machine': platform.machine(), 'stage': 'init', 'complete': False}
+
+def save_progress(stage=None):
+    if stage is not None:
+        info['stage'] = stage
+    if out_file:
+        try:
+            tmp = out_file + '.tmp'
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(info, f, ensure_ascii=True)
+            os.replace(tmp, out_file)
+        except Exception:
+            pass
+
+runtime = pathlib.Path(sys.executable).parent
+for name in ('torch', 'torchvision', 'torchaudio'):
+    path = runtime / 'Lib' / 'site-packages' / name / '__init__.py'
+    info['package_files'][name] = {'path': str(path), 'exists': path.is_file()}
+    try:
+        spec = importlib.util.find_spec(name)
+        info['module_specs'][name] = spec.origin if spec else None
+    except Exception:
+        info['module_specs'][name] = None
+for config in runtime.glob('python*._pth'):
+    try:
+        info['path_configs'][config.name] = config.read_text(encoding='utf-8-sig', errors='replace')
+    except OSError:
+        pass
 for name in ('torch', 'torchvision', 'torchaudio', 'numpy', 'comfy-aimdo', 'comfy-kitchen', 'transformers'):
     try:
         info['packages'][name] = importlib.metadata.version(name)
-    except importlib.metadata.PackageNotFoundError:
+    except Exception:
         info['packages'][name] = None
+save_progress('torch_import')
 try:
     import torch
     info['torch_version'] = str(torch.__version__)
     info['torch_cuda'] = torch.version.cuda
+    save_progress('cuda_check')
     info['cuda_available'] = torch.cuda.is_available()
     if info['cuda_available']:
         info['gpu'] = torch.cuda.get_device_name(0)
         info['capability'] = list(torch.cuda.get_device_capability(0))
         info['compiled_arches'] = torch.cuda.get_arch_list()
+        save_progress('cuda_kernel')
         value = torch.ones((32, 32), device='cuda')
         value = value @ value
         torch.cuda.synchronize()
@@ -342,32 +388,118 @@ try:
 except Exception as error:
     field = 'cuda_error' if info.get('torch_version') else 'torch_error'
     info[field] = type(error).__name__ + ': ' + str(error)
+    if field == 'torch_error':
+        info['torch_error_type'] = type(error).__name__
+        info['torch_missing_module'] = getattr(error, 'name', None)
+        info['torch_winerror'] = getattr(error, 'winerror', None)
+save_progress('module_imports')
 required = {'torchvision', 'torchaudio', 'aiohttp', 'safetensors', 'yaml', 'transformers', 'numpy', 'PIL'}
-for file in (pathlib.Path.cwd() / 'ComfyUI' / 'comfy').rglob('*.py'):
-    try:
-        text = file.read_text(encoding='utf-8', errors='replace')
-    except OSError:
-        continue
-    if 'comfy_aimdo.host_buffer' in text or re.search(r'from\s+comfy_aimdo\s+import[^\n]*\bhost_buffer\b', text):
-        required.add('comfy_aimdo.host_buffer')
-    if re.search(r'^\s*(?:from|import)\s+comfy_kitchen\b', text, re.M):
-        required.add('comfy_kitchen')
+try:
+    for file in (pathlib.Path.cwd() / 'ComfyUI' / 'comfy').rglob('*.py'):
+        try:
+            text = file.read_text(encoding='utf-8', errors='replace')
+        except OSError:
+            continue
+        if 'comfy_aimdo.host_buffer' in text or re.search(r'from\s+comfy_aimdo\s+import[^\n]*\bhost_buffer\b', text):
+            required.add('comfy_aimdo.host_buffer')
+        if re.search(r'^\s*(?:from|import)\s+comfy_kitchen\b', text, re.M):
+            required.add('comfy_kitchen')
+except OSError:
+    pass
 info['required_modules'] = sorted(required)
 for name in sorted(required):
     try:
         importlib.import_module(name)
     except Exception as error:
         info['import_errors'][name] = type(error).__name__ + ': ' + str(error)
-print('__KRITA_DIAGNOSTIC__=' + json.dumps(info, ensure_ascii=True))
+save_progress('requirements')
+print('\n__KRITA_DIAGNOSTIC__=' + json.dumps(info, ensure_ascii=True), flush=True)
 '''
+
+
+EXIT_CODE_HINTS = {
+    0xC0000135: "缺少系统 DLL（常见原因：未安装微软 VC++ 2015-2022 运行库或杀毒软件误删了 DLL）",
+    0xC000007B: "32/64 位 DLL 架构冲突",
+    0xC000001D: "CPU 不支持所需指令集（如 AVX2）或二进制不兼容",
+    0xC0000005: "原生模块内存访问冲突（常见原因：显卡驱动异常、CUDA 冲突或扩展 DLL 损坏）",
+    0xC0000409: "底层 C/C++ 运行时异常中止（如栈缓冲异常或 OpenMP/CUDA 终止）",
+    0xC00000FD: "进程栈溢出",
+}
+
+STAGE_NAMES = {
+    "init": "初始化 Python 信息",
+    "torch_import": "导入 Torch",
+    "cuda_check": "检测 CUDA 设备",
+    "cuda_kernel": "执行 GPU 矩阵运算测试",
+    "module_imports": "导入核心依赖模块",
+    "requirements": "核对已安装包与依赖清单",
+}
+
+
+def describe_exit_code(code):
+    if code is None or code == 0:
+        return ""
+    unsigned = code & 0xFFFFFFFF
+    hint = EXIT_CODE_HINTS.get(unsigned)
+    hex_code = f"0x{unsigned:08X}" if code < 0 or unsigned >= 0x80000000 else str(code)
+    return f"退出码 {hex_code}（{hint}）" if hint else f"退出码 {hex_code}"
 
 
 def clean_environment():
     env = os.environ.copy()
-    for key in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "_PYI_APPLICATION_HOME_DIR"):
-        env.pop(key, None)
+    for key in list(env):
+        if key.startswith("_PYI_") or key in (
+            "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "_MEIPASS2",
+            "PYTHONSTARTUP", "PYTHONINSPECT", "OPENSSL_MODULES",
+            "TCL_LIBRARY", "TK_LIBRARY", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE",
+        ):
+            env.pop(key, None)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and "PATH" in env:
+        norm_mei = os.path.normcase(os.path.normpath(meipass))
+        parts = [p for p in env["PATH"].split(os.pathsep)
+                 if p and os.path.normcase(os.path.normpath(p)) != norm_mei]
+        env["PATH"] = os.pathsep.join(parts)
     env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
     return env
+
+
+def parse_cuda_tag(version_text):
+    if not version_text:
+        return None, 0
+    match = re.search(r"\+cu(\d{2,3})\b", str(version_text))
+    if not match:
+        return None, 0
+    digits = match.group(1)
+    major, minor = int(digits[:-1]), int(digits[-1])
+    return f"{major}.{minor}", major * 1000 + minor * 10
+
+
+def inspect_installed_torch(root):
+    """Fast disk-only inspection of installed Torch files and CUDA tag (no subprocess)."""
+    from launcher_local import active_repair_dirs
+    root = Path(root)
+    search_bases = [*active_repair_dirs(root), root / "python_embeded" / "Lib" / "site-packages"]
+    present = False
+    version = None
+    for base in search_bases:
+        if (base / "torch" / "__init__.py").is_file():
+            present = True
+            for meta in sorted(base.glob("torch-*.dist-info/METADATA")):
+                try:
+                    text = meta.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                if re.search(r"^Name:\s*torch\s*$", text, re.M):
+                    ver = re.search(r"^Version:\s*(.+?)\s*$", text, re.M)
+                    if ver:
+                        version = ver.group(1).strip()
+                        break
+            if version:
+                break
+    cuda_str, cuda_api = parse_cuda_tag(version)
+    return {"present": present, "version": version, "cuda": cuda_str, "cuda_api": cuda_api}
 
 
 def driver_information():
@@ -389,7 +521,7 @@ def driver_information():
     if smi:
         try:
             process = subprocess.run([smi, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader,nounits"],
-                                     capture_output=True, encoding="utf-8", errors="replace", timeout=10,
+                                     capture_output=True, stdin=subprocess.DEVNULL, encoding="utf-8", errors="replace", timeout=10,
                                      creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             if process.returncode == 0:
                 result["gpus"] = process.stdout.strip().splitlines()
@@ -399,9 +531,18 @@ def driver_information():
 
 
 def classify_environment(info, driver):
-    if info.get("runtime_error"):
-        return "python_error", "内置 Python 未能执行检测；请查看报告中的原始错误。"
+    if info.get("runtime_error") or info.get("incomplete_stage"):
+        stage = STAGE_NAMES.get(info.get("incomplete_stage"), info.get("incomplete_stage"))
+        exit_hint = describe_exit_code(info.get("exit_code"))
+        extra = "；".join(part for part in (f"中止阶段：{stage}" if stage else "", exit_hint) if part)
+        return "python_error", "内置 Python 未能完成检测" + (f"（{extra}）" if extra else "") + "；请查看控制台与报告中的原始错误。"
     if info.get("torch_error"):
+        if info.get("torch_missing_module") == "torch" or re.search(r"No module named ['\"]torch['\"]", info["torch_error"]):
+            if info.get("package_files", {}).get("torch", {}).get("exists"):
+                return "python_path_error", "Torch 文件存在，但内置 Python 没有找到它。请点击“检测并修复环境（含 Torch）”检查 Python 路径配置。"
+            return "torch_missing", "内置 Python 缺少 Torch，尚未进入显卡驱动检测。请点击“检测并修复环境（含 Torch）”，从国内源补装或从配套核心包恢复；模型无需重下载。"
+        if info.get("torch_winerror") or re.search(r"DLL load failed|WinError|c10\.dll|torch_cpu\.dll|fbgemm\.dll", info["torch_error"], re.I):
+            return "torch_binary_error", "Torch 的 DLL 加载失败。请查看报告中的原始 DLL 错误，区分运行库、缺文件和系统兼容；本次不会通过普通依赖源重装 CUDA。"
         return "torch_import_error", "Torch 导入失败；可能是缺文件、VC++ 运行库或包冲突，不能直接判定为驱动问题。"
     cuda = info.get("torch_cuda")
     if not cuda:
@@ -409,12 +550,17 @@ def classify_environment(info, driver):
     if not info.get("kernel_ok"):
         message = (info.get("cuda_error", "") + info.get("torch_error", "")).lower()
         if "no kernel image" in message or "not compatible" in message:
-            return "gpu_architecture", "Torch 中的 GPU 架构与本机显卡不匹配，需要对应显卡的课程环境包。"
-        cuda_major = int(str(cuda).split(".", 1)[0])
+            return "gpu_architecture", "Torch 中的 GPU 架构与本机显卡不匹配，需要对应显卡的课程环境包或使用 CPU 兼容模式。"
+        parts = str(cuda).split(".", 1)
+        minor_match = re.match(r"\d+", parts[1]) if len(parts) > 1 else None
+        cuda_req_api = int(parts[0]) * 1000 + (int(minor_match.group()) * 10 if minor_match else 0)
         api = driver.get("cuda_api", 0)
-        if "too old" in message or (api and api // 1000 < cuda_major):
-            return "driver_too_old", f"本机驱动支持到 CUDA {driver.get('cuda_max', '未知')}，当前包是 CUDA {cuda}。需要更新适配驱动，或改用兼容环境包。"
-        return "cuda_unavailable", "GPU 实际计算测试未通过；请根据报告区分驱动、显卡架构和环境问题。"
+        if "too old" in message or (api and api < cuda_req_api):
+            extra = ""
+            if info.get("torch_version") == "2.10.0+cu130" and api >= 12080:
+                extra = "您也可以直接在“环境维护 → 检测并修复环境（含 Torch）”一键切换为新版 CUDA 12.8 课程 Torch。"
+            return "driver_too_old", f"本机驱动支持到 CUDA {driver.get('cuda_max', '未知')}，当前包是 CUDA {cuda}。请更新 NVIDIA 驱动，或在启动时选择 CPU 兼容模式。{extra}"
+        return "cuda_unavailable", "GPU 实际计算测试未通过；请根据报告区分驱动、显卡架构和环境问题，或在启动时选择 CPU 兼容模式。"
     if info.get("requirements_scan_error"):
         return "dependency_error", "依赖版本清单读取失败，请查看报告或从同版下载包恢复 Python 环境。"
     if info.get("import_errors") or info.get("requirements_issues"):
@@ -424,7 +570,7 @@ def classify_environment(info, driver):
     return "ok", "GPU 计算和核心依赖检测通过。"
 
 
-def diagnose_environment(root, full=True):
+def diagnose_environment(root, full=True, timeout=180):
     root = Path(root)
     python = root / "python_embeded" / "python.exe"
     report = {"launcher_version": PATCH_VERSION, "comfy_root": str(root),
@@ -432,24 +578,72 @@ def diagnose_environment(root, full=True):
     if not python.is_file() or not (root / "ComfyUI" / "main.py").is_file():
         report.update(code="environment_missing", message="ComfyUI 环境不完整，请先安装或重新指定便携版目录。")
         return report
-    options = dict(cwd=str(root), env=clean_environment(), capture_output=True,
+    env = clean_environment()
+    temp_dir = tempfile.mkdtemp(prefix="krita_diag_")
+    diag_file = Path(temp_dir) / "result.json"
+    env["KRITA_DIAG_OUT"] = str(diag_file)
+    options = dict(cwd=str(root), env=env, capture_output=True, stdin=subprocess.DEVNULL,
                    encoding="utf-8", errors="replace", creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     try:
         from launcher_dependencies import REQUIREMENT_DIAGNOSTIC
-        code = DIAGNOSTIC_CODE.replace("print('__KRITA_DIAGNOSTIC__='", REQUIREMENT_DIAGNOSTIC + "\nprint('__KRITA_DIAGNOSTIC__='")
-        process = subprocess.run([str(python), "-s", "-c", code], timeout=90, **options)
+        marker = "print('\\n__KRITA_DIAGNOSTIC__='"
+        code = DIAGNOSTIC_CODE.replace(
+            marker,
+            REQUIREMENT_DIAGNOSTIC + "\ninfo['complete'] = True\nsave_progress('done')\n" + marker,
+        )
+        process = subprocess.run([str(python), "-s", "-B", "-c", code], timeout=timeout, **options)
         report["python_exit_code"] = process.returncode
         report["stderr"] = process.stderr[-12000:]
+        file_info = None
+        if diag_file.is_file():
+            try:
+                file_info = json.loads(diag_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                file_info = None
         lines = [line.split("=", 1)[1] for line in process.stdout.splitlines() if line.startswith("__KRITA_DIAGNOSTIC__=")]
-        info = json.loads(lines[-1]) if lines else {"runtime_error": process.stdout[-12000:] or process.stderr[-12000:]}
-        if full and lines:
+        stdout_info = None
+        if lines:
+            try:
+                stdout_info = json.loads(lines[-1])
+            except ValueError:
+                stdout_info = None
+        completed = bool(stdout_info or (file_info and file_info.get("complete")))
+        if completed:
+            info = file_info if (file_info and file_info.get("complete")) else stdout_info
+        else:
+            info = dict(file_info) if isinstance(file_info, dict) else {}
+            if info.get("stage"):
+                info["incomplete_stage"] = info["stage"]
+            info["exit_code"] = process.returncode
+            raw_error = (process.stderr or "").strip()[-12000:] or (process.stdout or "").strip()[-12000:]
+            info["runtime_error"] = raw_error or (describe_exit_code(process.returncode) or "内置 Python 异常退出且无输出")
+        if full and completed:
             check = subprocess.run([str(python), "-s", "-m", "pip", "check"], timeout=60, **options)
             info["pip_check_returncode"] = check.returncode
             info["pip_check_output"] = (check.stdout + check.stderr)[-16000:]
         report["environment"] = info
         report["code"], report["message"] = classify_environment(info, report["driver"])
-    except (OSError, subprocess.TimeoutExpired, ValueError) as error:
+    except subprocess.TimeoutExpired as error:
+        partial = None
+        if diag_file.is_file():
+            try:
+                partial = json.loads(diag_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                partial = None
+        stage = STAGE_NAMES.get(partial.get("stage"), "") if isinstance(partial, dict) else ""
+        if isinstance(partial, dict):
+            report["environment"] = partial
+        if getattr(error, "stderr", None):
+            report["stderr"] = str(error.stderr)[-4000:]
+        stage_text = f"（卡在：{stage}）" if stage else ""
+        report.update(
+            code="diagnostic_timeout",
+            message=f"环境检测超过 {timeout} 秒仍未完成{stage_text}，可能是首次加载 Torch、杀毒软件扫描或显卡初始化较慢。建议将 ComfyUI 目录加入杀毒白名单后重试，或直接点一键启动。",
+        )
+    except (OSError, ValueError) as error:
         report.update(code="diagnostic_error", message="环境检测未完成：" + str(error))
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
     return report
 
 
@@ -465,6 +659,15 @@ def present_report(app, report):
             ui_log(app, f"{name}: {error}\n")
         if environment.get("cuda_error") or environment.get("torch_error"):
             ui_log(app, str(environment.get("cuda_error") or environment.get("torch_error")) + "\n")
+        if environment.get("runtime_error"):
+            exit_hint = describe_exit_code(report.get("python_exit_code"))
+            if exit_hint:
+                ui_log(app, f"进程状态：{exit_hint}\n")
+            ui_log(app, "原始错误输出：\n" + str(environment["runtime_error"])[-1500:] + "\n")
+    if report.get("stderr") and report.get("code") in ("python_error", "diagnostic_timeout", "diagnostic_error"):
+        stderr_tail = str(report["stderr"]).strip()[-1500:]
+        if stderr_tail and stderr_tail not in str(environment.get("runtime_error", "")):
+            ui_log(app, "标准错误（stderr）：\n" + stderr_tail + "\n")
     return str(path)
 
 
@@ -497,7 +700,23 @@ def inspect_environment_button(app):
     threading.Thread(target=worker, daemon=True).start()
 
 
+def ask_on_ui(app, callback, default=None):
+    done = threading.Event()
+    box = {"value": default}
+    def invoke():
+        try:
+            box["value"] = callback()
+        except Exception:
+            box["value"] = default
+        finally:
+            done.set()
+    app.after(0, invoke)
+    done.wait()
+    return box["value"]
+
+
 def start_checked_process(app):
+    """Fast non-blocking startup: skip heavy 90s diagnostics and support CPU fallback."""
     def reset():
         app.start_btn.configure(state="normal", text="一键启动")
         app.stop_btn.configure(state="disabled")
@@ -507,25 +726,85 @@ def start_checked_process(app):
         root = app._resolve_comfy_root()
         if not root:
             raise RuntimeError("请先安装或指定 ComfyUI 便携版目录")
+        root_path = Path(root)
+        python_exe = root_path / "python_embeded" / "python.exe"
+        main_py = root_path / "ComfyUI" / "main.py"
+        if not python_exe.is_file() or not main_py.is_file():
+            raise RuntimeError("ComfyUI 环境不完整（缺少内置 Python 或 ComfyUI/main.py），请先安装或重新指定便携版目录")
         app.comfy_dir = root
-        ui_log(app, "正在检测本机 GPU、驱动和核心依赖……\n")
-        report = diagnose_environment(root)
-        present_report(app, report)
-        if report["code"] not in ("ok", "dependency_conflict"):
-            raise RuntimeError(report["message"])
-        if report["code"] == "dependency_conflict":
-            ui_log(app, "pip 检测到版本约束冲突，报告已保存；GPU 和核心导入通过，继续尝试启动并保留实际错误日志。\n")
+        torch_info = inspect_installed_torch(root_path)
+        msgbox = getattr(app, "_launcher_msgbox", None)
+        if not torch_info["present"]:
+            ui_log(app, "启动前快速检查：内置 Python 缺少 Torch。无需重新下载模型，请打开“环境维护 → 2. 检测 / 修复环境（含 Torch）”补装。\n")
+            if msgbox is not None:
+                open_fix = ask_on_ui(
+                    app,
+                    lambda: msgbox.askyesno(
+                        "缺少 Torch 环境",
+                        "检测到当前 ComfyUI 的内置 Python 缺少 Torch。\n\n模型和工作流无需重新下载，是否立即打开“检测与修复依赖”进行国内源补装？",
+                        parent=app,
+                    ),
+                    default=False,
+                )
+                if open_fix:
+                    app.after(0, app.repair_comfy_dependencies)
+            raise RuntimeError("内置 Python 缺少 Torch，请点击“环境维护 → 2. 检测 / 修复环境（含 Torch）”补装")
+
+        use_cpu = False
+        driver = driver_information()
+        req_api = torch_info.get("cuda_api", 0)
+        driver_api = driver.get("cuda_api", 0)
+        if req_api and driver_api < req_api:
+            req_cuda = torch_info.get("cuda") or "GPU"
+            ver = torch_info.get("version") or "GPU Torch"
+            if driver_api:
+                reason = f"本机 NVIDIA 驱动最高支持 CUDA {driver.get('cuda_max', '未知')}，当前环境包需要 CUDA {req_cuda}（Torch {ver}）。"
+            else:
+                reason = f"未检测到可用的 NVIDIA 显卡驱动，当前环境包为 CUDA {req_cuda}（Torch {ver}）。"
+            migrate_tip = ""
+            if ver == "2.10.0+cu130" and driver_api >= 12080:
+                migrate_tip = "\n提示：您的驱动已满足新版 CUDA 12.8 要求，也可在“环境维护 → 2. 检测 / 修复环境（含 Torch）”一键切换为 CUDA 12.8。"
+            ui_log(app, f"启动前快速检查：{reason}{migrate_tip}\n")
+            if msgbox is not None:
+                choice = ask_on_ui(
+                    app,
+                    lambda: msgbox.askyesnocancel(
+                        "显卡驱动或 GPU 不满足当前 CUDA 版本",
+                        f"{reason}{migrate_tip}\n\n请选择启动方式：\n"
+                        "• 点击【是】：以 CPU 兼容模式（--cpu）直接启动（无 N 卡或暂不更新驱动时可用）\n"
+                        "• 点击【否】：仍按默认 GPU 模式直接尝试启动\n"
+                        "• 点击【取消】：取消本次启动，先更新显卡驱动或修复环境",
+                        parent=app,
+                    ),
+                    default=True,
+                )
+                if choice is None:
+                    app.after(0, app.set_status, "已取消启动；请更新显卡驱动或在“环境维护”修复环境")
+                    app.after(0, reset)
+                    return
+                use_cpu = bool(choice)
+            else:
+                use_cpu = True
+
+        app._comfy_cpu_mode = use_cpu
+        app._comfy_error_prompted = False
         startup = subprocess.STARTUPINFO() if os.name == "nt" else None
         if startup:
             startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
-        # Run the checked interpreter directly; the stock .bat prints a generic
-        # driver warning after every exit, including unrelated import failures.
-        command = [str(Path(root) / "python_embeded" / "python.exe"), "-s", "ComfyUI/main.py", "--windows-standalone-build"]
+        # Run the portable interpreter directly; skip the stock .bat pause/generic warning.
+        command = [str(python_exe), "-s", "ComfyUI/main.py", "--windows-standalone-build"]
+        if use_cpu:
+            command.insert(3, "--cpu")
+            ui_log(app, "正在以 CPU 兼容模式（--cpu）直接启动 ComfyUI……\n")
+        else:
+            ver_label = f"（Torch {torch_info['version']}）" if torch_info.get("version") else ""
+            ui_log(app, f"启动前快速检查通过{ver_label}，正在直接启动 ComfyUI……\n")
         app.comfy_process = subprocess.Popen(command, cwd=root, env=clean_environment(),
                                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                              stdin=subprocess.DEVNULL, startupinfo=startup)
         threading.Thread(target=app.read_process_output, args=(app.comfy_process,), daemon=True).start()
-        app.after(0, app.set_status, "等待 ComfyUI 就绪，然后自动打开 Krita……")
+        status = "等待 ComfyUI（CPU 模式）就绪，然后自动打开 Krita……" if use_cpu else "等待 ComfyUI 就绪，然后自动打开 Krita……"
+        app.after(0, app.set_status, status)
     except Exception as error:
         app.comfy_process = None
         ui_log(app, "启动前检测：" + str(error) + "\n")
@@ -583,6 +862,7 @@ def install_repository(app, target_dir):
     """Extract a core only into an empty staging folder; preserve models on retry."""
     target = Path(target_dir).resolve()
     try:
+        from launcher_local import check_core_package, check_runtime_files, restore_python
         if getattr(app, "_launcher_task_cancel", None) is not None:
             raise RuntimeError("本地文件或依赖正在处理中，请等待进度窗口结束后再在线安装")
         app._launcher_install_busy = True
@@ -597,12 +877,14 @@ def install_repository(app, target_dir):
         if root is None:
             core = target / "_launcher_downloads" / core_name
             app._download_modelscope_file(repo, revision, core_name, str(core), token=token, minimum_size_bytes=100 * 1024 * 1024)
+            check_core_package(core)
             staging = target / ("_launcher_install_" + str(time.time_ns()))
             ui_log(app, "下载已校验，开始解压核心环境……\n")
             checked_extract_zip(core, staging)
             unpacked = resolve_portable(staging)
             if unpacked is None:
                 raise PermanentDownloadError("核心包没有完整的 ComfyUI 和内置 Python；暂存文件已保留")
+            check_runtime_files(unpacked)
             final = target / "ComfyUI_windows_portable"
             if final.exists():
                 raise PermanentDownloadError("目标中已有不完整环境，为保护现有文件，请选一个新安装目录")
@@ -610,6 +892,13 @@ def install_repository(app, target_dir):
             if staging.exists() and not any(staging.iterdir()):
                 staging.rmdir()
             root = final
+        try:
+            check_runtime_files(root)
+        except RuntimeError:
+            core = target / "_launcher_downloads" / core_name
+            ui_log(app, "已有目录的 Torch 文件不完整，先恢复配套 Python 环境；模型保持原位置。\n")
+            app._download_modelscope_file(repo, revision, core_name, str(core), token=token, minimum_size_bytes=100 * 1024 * 1024)
+            restore_python(core, root)
         app.comfy_dir = str(root)
         app.settings["comfy_dir"] = str(root)
         app.settings["last_install_dir"] = str(target)
@@ -621,7 +910,7 @@ def install_repository(app, target_dir):
         ui_log(app, "\n模型完整性校验完成，开始检测 GPU 和依赖……\n")
         report = diagnose_environment(root)
         present_report(app, report)
-        app.after(0, app.set_status, "安装文件已完整，" + report["message"])
+        app.after(0, app.set_status, ("安装并检测通过：" if report["code"] == "ok" else "资源已安装，环境尚需处理：") + report["message"])
     except Exception as error:
         ui_log(app, "\n安装尚未完成：" + str(error) + "\n已下载的文件和断点均保留。\n")
         app.after(0, app.set_status, "安装尚未完成，请查看控制台；再次安装可续传")
@@ -681,12 +970,22 @@ def apply_patch(module):
     def build_ui(self):
         original_build(self)
         from launcher_local import open_manual_download
-        self.btn_repair_comfy_deps.configure(text="2. 检测 / 修复依赖（显示进度）", command=self.repair_comfy_dependencies)
+        self._launcher_msgbox = module.msgbox
+        self.btn_repair_comfy_deps.configure(text="2. 检测 / 修复环境（含 Torch）", command=self.repair_comfy_dependencies)
         self.btn_manual_download = module.ctk.CTkButton(self.btn_download_ms.master, text="手动下载",
                                                        command=lambda: open_manual_download(self, module), height=40)
         self.btn_manual_download.pack(fill="x", padx=20, pady=(8, 12))
     app.build_ui = build_ui
     app._list_modelscope_repo_files = list_repo_files
+    def normalize_environment_path(self, selected):
+        if not selected:
+            return None
+        selected = Path(selected).absolute()
+        for candidate in (selected, selected / "ComfyUI_windows_portable", selected.parent if selected.name.lower() == "comfyui" else selected):
+            if (candidate / "ComfyUI/main.py").is_file():
+                return str(candidate)
+        return None
+    app._normalize_comfy_root = normalize_environment_path
     app._download_modelscope_file = download_modelscope_file
     app.build_modelscope_file_urls = lambda self, repo, revision, path: file_urls(repo, revision, path)
     from launcher_dependencies import open_dependency_tools
@@ -695,8 +994,20 @@ def apply_patch(module):
     app._repair_comfy_dependencies_thread = lambda self, *args: open_dependency_tools(self, module)
     app._verify_comfy_core_dependency = verify_core_modules
     app._verify_torch_cuda = verify_gpu_compute
-    app._prompt_repair_missing_core_dependency = lambda self: ui_log(self, "检测到核心依赖错误，请使用环境检测导出报告并恢复同版课程环境。\n")
-    app._prompt_repair_torch_cuda_environment = lambda self: ui_log(self, "检测到 GPU 运行错误，请查看环境报告；不会自动卸载 Torch。\n")
+    def prompt_missing_dep(self):
+        if getattr(self, "_comfy_error_prompted", False):
+            return
+        self._comfy_error_prompted = True
+        ui_log(self, "\n[提示] 检测到核心依赖缺失或损坏，请点击左侧“环境维护 → 2. 检测 / 修复环境（含 Torch）”进行检测和自动修复。\n")
+
+    def prompt_gpu_error(self):
+        if getattr(self, "_comfy_cpu_mode", False) or getattr(self, "_comfy_error_prompted", False):
+            return
+        self._comfy_error_prompted = True
+        ui_log(self, "\n[提示] 检测到 GPU/CUDA 不可用；请先更新 NVIDIA 驱动（CUDA 12.8 需 570.26+），或在“环境维护 → 2. 检测 / 修复环境（含 Torch）”检测，或下次启动时选择 CPU 兼容模式。\n")
+
+    app._prompt_repair_missing_core_dependency = prompt_missing_dep
+    app._prompt_repair_torch_cuda_environment = prompt_gpu_error
     app._download_ms_thread_requests = install_repository
     app._start_process = start_checked_process
     app._patch_krita_plugin = lambda self: None
